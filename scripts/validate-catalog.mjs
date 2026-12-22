@@ -44,6 +44,11 @@ const PREVIEW_HOST_RE =
   /^(?!.*\.(?:localhost|local|internal|test|invalid)$)(?!.*\.home\.arpa$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const ENV_NAME_RE =
   /^(?!(?:HOST|PORT|DATA_DIR)$)(?!POCKETS_)[A-Za-z_][A-Za-z0-9_]*$/;
+const SOURCE_REPO_RE =
+  /^(?![A-Za-z0-9-]*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/(?!.*\.\.)(?:[A-Za-z0-9_]|[A-Za-z0-9_][A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])$/;
+const SOURCE_COMMIT_RE = /^[0-9a-f]{7,40}$/;
+const SOURCE_TAG_RE =
+  /^(?![-/])(?!.*\.\.)(?!.*\/$)[^\s\u0000-\u001f\u007f-\u009f?#%\\]+$/;
 const HIDDEN_DISPLAY_RE =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200e-\u200f\u2028-\u202e\u2066-\u2069]/;
 
@@ -70,10 +75,39 @@ const FORBIDDEN_CREDENTIAL_NAMES = new Set([
 const FORBIDDEN_CREDENTIAL_EXTS = new Set([".pem", ".key", ".p12", ".pfx"]);
 const ALLOWED_CATALOG_ENTRY_KEYS = new Set([
   "repo",
+  "branch",
   "name",
   "description",
   "verified",
 ]);
+
+const BRANCH_SEGMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/;
+
+export function isValidBranchRef(branch) {
+  if (
+    typeof branch !== "string" ||
+    branch.length === 0 ||
+    branch.length > 200
+  ) {
+    return false;
+  }
+  if (branch.toUpperCase() === "HEAD") return false;
+  if (branch.startsWith("/") || branch.endsWith("/") || branch.includes("//")) {
+    return false;
+  }
+  if (branch.startsWith("refs/") || branch.endsWith(".lock")) return false;
+  return branch.split("/").every((seg) => {
+    if (!BRANCH_SEGMENT_RE.test(seg)) return false;
+    if (seg.endsWith(".") || seg.includes("..")) return false;
+    return true;
+  });
+}
+
+function catalogEntryKey(entry) {
+  const repo = typeof entry?.repo === "string" ? entry.repo.toLowerCase() : "";
+  const branch = typeof entry?.branch === "string" ? entry.branch : "";
+  return branch ? `${repo}@${branch}` : repo;
+}
 
 const STARTER_PLACEHOLDER_DESCRIPTIONS = [
   "a small persistent web app you control",
@@ -457,6 +491,8 @@ function validateV2ManifestBody(manifest, errors) {
       "compose",
       "previewApis",
       "runtimeVariables",
+      "snapshot",
+      "sources",
     ]),
     "pocket.yaml",
     errors,
@@ -773,6 +809,90 @@ function validateV2ManifestBody(manifest, errors) {
   }
 }
 
+function validateSources(sources, errors) {
+  if (!sources || typeof sources !== "object" || Array.isArray(sources)) {
+    errors.push("sources must be a mapping.");
+    return;
+  }
+  const entries = Object.entries(sources);
+  if (entries.length > 16) {
+    errors.push("sources supports at most 16 repositories.");
+  }
+  const seenBuildArgs = new Set();
+  for (const [name, spec] of entries) {
+    const scope = `sources.${name}`;
+    if (!SERVICE_NAME_RE.test(name)) {
+      errors.push(`${scope}: invalid source name.`);
+    }
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      errors.push(`${scope} must be an object.`);
+      continue;
+    }
+    checkNoUnknownKeys(
+      spec,
+      new Set(["repo", "branch", "commit", "tag", "buildArg"]),
+      scope,
+      errors,
+    );
+    if (
+      typeof spec.repo !== "string" ||
+      spec.repo.endsWith(".git") ||
+      !SOURCE_REPO_RE.test(spec.repo)
+    ) {
+      errors.push(
+        `${scope}.repo must be a valid public GitHub repository in 'owner/repo' form.`,
+      );
+    }
+    if (spec.branch !== undefined && !isValidBranchRef(spec.branch)) {
+      errors.push(`${scope}.branch must be a valid Git branch name.`);
+    }
+    if (spec.commit !== undefined && spec.tag !== undefined) {
+      errors.push(
+        `${scope} cannot specify both 'commit' and 'tag'; choose one.`,
+      );
+    }
+    if (
+      spec.commit !== undefined &&
+      (typeof spec.commit !== "string" || !SOURCE_COMMIT_RE.test(spec.commit))
+    ) {
+      errors.push(
+        `${scope}.commit must be a 7 to 40 character lowercase hexadecimal Git commit SHA.`,
+      );
+    }
+    if (
+      spec.tag !== undefined &&
+      (typeof spec.tag !== "string" ||
+        spec.tag.length < 1 ||
+        spec.tag.length > 128 ||
+        !SOURCE_TAG_RE.test(spec.tag))
+    ) {
+      errors.push(
+        `${scope}.tag must be a valid Git tag or release name (1-128 chars, no whitespace or traversal).`,
+      );
+    }
+    if (spec.buildArg !== undefined) {
+      if (
+        typeof spec.buildArg !== "string" ||
+        spec.buildArg.length > 128 ||
+        !ENV_NAME_RE.test(spec.buildArg)
+      ) {
+        errors.push(
+          `${scope}.buildArg must be a valid non-reserved environment variable name (max 128 chars).`,
+        );
+      } else if (seenBuildArgs.has(spec.buildArg)) {
+        errors.push(
+          `${scope}.buildArg '${spec.buildArg}' must appear only once across sources.`,
+        );
+      } else {
+        seenBuildArgs.add(spec.buildArg);
+      }
+      if (spec.commit === undefined && spec.tag === undefined) {
+        errors.push(`${scope}.buildArg requires a pinned 'commit' or 'tag'.`);
+      }
+    }
+  }
+}
+
 export function validatePocketManifest(yamlText) {
   const errors = [];
   let manifest;
@@ -844,6 +964,8 @@ export function validatePocketManifest(yamlText) {
         "storage",
         "previewApis",
         "runtimeVariables",
+        "snapshot",
+        "sources",
       ]),
       "pocket.yaml",
       errors,
@@ -970,7 +1092,7 @@ export function validatePocketManifest(yamlText) {
         }
         checkNoUnknownKeys(
           v,
-          new Set(["name", "kind", "purpose", "required"]),
+          new Set(["name", "kind", "purpose", "required", "autoGenerate"]),
           scope,
           errors,
         );
@@ -994,8 +1116,106 @@ export function validatePocketManifest(yamlText) {
         if (v.required !== undefined && typeof v.required !== "boolean") {
           errors.push(`${scope}.required must be a boolean.`);
         }
+        if (
+          v.autoGenerate !== undefined &&
+          typeof v.autoGenerate !== "boolean"
+        ) {
+          errors.push(`${scope}.autoGenerate must be a boolean.`);
+        } else if (v.autoGenerate === true && v.kind !== "secret") {
+          errors.push(
+            `${scope}.autoGenerate is only supported for kind: secret.`,
+          );
+        }
       });
     }
+  }
+
+  // snapshot (optional)
+  if (manifest.snapshot !== undefined) {
+    const snap = manifest.snapshot;
+    if (!snap || typeof snap !== "object" || Array.isArray(snap)) {
+      errors.push("snapshot must be an object.");
+    } else {
+      checkNoUnknownKeys(snap, new Set(["include"]), "snapshot", errors);
+      if (snap.include !== undefined) {
+        if (!Array.isArray(snap.include)) {
+          errors.push("snapshot.include must be an array.");
+        } else {
+          if (snap.include.length > 32) {
+            errors.push("snapshot.include supports at most 32 entries.");
+          }
+          const seen = new Set();
+          snap.include.forEach((raw, idx) => {
+            const scope = `snapshot.include[${idx}]`;
+            if (typeof raw !== "string" || raw.trim().length === 0) {
+              errors.push(`${scope} must be a non-empty relative path.`);
+              return;
+            }
+            const normalized = raw.replace(/\/\*\*$/, "").replace(/\/+$/, "");
+            if (
+              normalized.length === 0 ||
+              normalized.length > 240 ||
+              normalized.startsWith("/") ||
+              normalized.includes("\\") ||
+              normalized.includes(":") ||
+              normalized.includes("*") ||
+              normalized.includes("?") ||
+              /[\s\u0000-\u001f]/.test(normalized)
+            ) {
+              errors.push(
+                `${scope} must be a safe relative path (optional trailing '/**').`,
+              );
+              return;
+            }
+            const segs = normalized.split("/");
+            if (segs.some((s) => s === "" || s === "." || s === "..")) {
+              errors.push(
+                `${scope} must not contain empty, '.', or '..' segments.`,
+              );
+              return;
+            }
+            const forbiddenDirs = new Set([
+              ...EXCLUDED_DIRS,
+              ".ssh",
+              ".aws",
+              ".gnupg",
+              ".kube",
+              ".docker",
+              ".npmrc",
+              ".netrc",
+              ".pypirc",
+            ]);
+            for (const seg of segs) {
+              const lower = seg.toLowerCase();
+              if (
+                forbiddenDirs.has(lower) ||
+                FORBIDDEN_CREDENTIAL_NAMES.has(lower) ||
+                lower === ".env" ||
+                (lower.startsWith(".env.") &&
+                  lower !== ".env.defaults" &&
+                  lower !== ".env.example") ||
+                FORBIDDEN_CREDENTIAL_EXTS.has(path.extname(lower))
+              ) {
+                errors.push(
+                  `${scope} cannot include forbidden path component '${seg}'.`,
+                );
+                return;
+              }
+            }
+            if (seen.has(normalized)) {
+              errors.push(`${scope} '${raw}' is duplicated.`);
+            } else {
+              seen.add(normalized);
+            }
+          });
+        }
+      }
+    }
+  }
+
+  // sources (optional)
+  if (manifest.sources !== undefined) {
+    validateSources(manifest.sources, errors);
   }
 
   return { ok: errors.length === 0, errors, manifest };
@@ -1131,6 +1351,11 @@ export function validateComposeFile(text, label = "compose.yaml") {
   if (Buffer.byteLength(text, "utf8") > MAX_ROOT_CONFIG_BYTES) {
     errors.push(`${label} exceeds the 128 KiB size limit.`);
   }
+  if (text.includes("# POCKETS-WRAPPER-PLACEHOLDER")) {
+    errors.push(
+      `${label}: still contains the unadapted # POCKETS-WRAPPER-PLACEHOLDER header.`,
+    );
+  }
 
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -1143,14 +1368,22 @@ export function validateComposeFile(text, label = "compose.yaml") {
         `${label}:${lineNo}: 'privileged: true' is forbidden in Hub Pockets.`,
       );
     }
-    if (/^(?:network_mode|pid|ipc|uts)\s*:\s*["']?host["']?\b/i.test(cleaned)) {
+    if (
+      /^(?:pid|ipc|uts|userns_mode|cgroup|cgroup_parent|network_mode)\s*:/i.test(
+        cleaned,
+      )
+    ) {
       errors.push(
-        `${label}:${lineNo}: host namespace sharing (${cleaned}) is forbidden.`,
+        `${label}:${lineNo}: host/namespace directive (${cleaned}) is forbidden.`,
       );
     }
-    if (/^devices\s*:/i.test(cleaned)) {
+    if (
+      /^(?:devices|extra_hosts|volumes_from|secrets|security_opt)\s*:/i.test(
+        cleaned,
+      )
+    ) {
       errors.push(
-        `${label}:${lineNo}: raw host 'devices' passthrough is forbidden in Hub Pockets.`,
+        `${label}:${lineNo}: disallowed Compose directive (${cleaned}) is forbidden in Hub Pockets.`,
       );
     }
     if (/(?:docker|podman)\.sock\b/i.test(cleaned)) {
@@ -1163,7 +1396,10 @@ export function validateComposeFile(text, label = "compose.yaml") {
         `${label}:${lineNo}: disabling seccomp/apparmor is forbidden.`,
       );
     }
-    if (/^-\s*["']?(?:\/|~\/|\.\.\/)[^:]*:/.test(cleaned)) {
+    if (
+      /^-\s*["']?(?:\/|~\/|\.\.?\/|\$)[^:]*:/.test(cleaned) ||
+      /^type\s*:\s*["']?bind["']?\b/i.test(cleaned)
+    ) {
       errors.push(
         `${label}:${lineNo}: raw host bind mounts (${cleaned}) are forbidden in Hub submissions; use named volumes or externalFolderBindings.`,
       );
@@ -1174,7 +1410,8 @@ export function validateComposeFile(text, label = "compose.yaml") {
         const cap = rawCap
           .trim()
           .replace(/^["']|["']$/g, "")
-          .toUpperCase();
+          .toUpperCase()
+          .replace(/^CAP_/, "");
         if (cap && !ALLOWED_CAPABILITIES.has(cap)) {
           errors.push(
             `${label}:${lineNo}: disallowed capability '${cap}' in cap_add.`,
@@ -1198,7 +1435,7 @@ export function validateComposeFile(text, label = "compose.yaml") {
         if (nextIndent <= baseIndent) break;
         const m = /^-\s*["']?([A-Za-z0-9_]+)["']?$/.exec(nextTrim);
         if (m) {
-          const cap = m[1].toUpperCase();
+          const cap = m[1].toUpperCase().replace(/^CAP_/, "");
           if (!ALLOWED_CAPABILITIES.has(cap)) {
             errors.push(
               `${label}:${j + 1}: disallowed capability '${cap}' in cap_add.`,
@@ -1258,7 +1495,13 @@ export function validateTreeEntries(entries) {
     const base = parts[parts.length - 1];
     const baseLower = base.toLowerCase();
     if (parts.length === 1) {
-      if (baseLower === "readme.md" || baseLower === "readme") hasReadme = true;
+      if (
+        baseLower === "pockets_readme.md" ||
+        baseLower === "readme.md" ||
+        baseLower === "readme"
+      ) {
+        hasReadme = true;
+      }
       if (
         baseLower === "license" ||
         baseLower === "license.md" ||
@@ -1298,7 +1541,9 @@ export function validateTreeEntries(entries) {
     errors.push(`Repository exceeds Pockets' 50 MiB total snapshot limit.`);
   }
   if (!hasReadme) {
-    errors.push("Repository must include a root README.md.");
+    errors.push(
+      "Repository must include a root POCKETS_README.md or README.md.",
+    );
   }
   if (!hasLicense) {
     errors.push("Repository must include a root LICENSE file.");
@@ -1375,14 +1620,28 @@ export function validateCatalogStructure(
       entry.repo.includes("..")
     ) {
       errors.push(`${scope}.repo must be a valid GitHub 'owner/repo' slug.`);
-    } else {
-      const lower = entry.repo.toLowerCase();
-      if (seenRepos.has(lower)) {
+    }
+    if (entry.branch !== undefined && !isValidBranchRef(entry.branch)) {
+      errors.push(
+        `${scope}.branch must be a valid Git branch name (for example, 'pockets' or 'feature/pockets').`,
+      );
+    }
+    if (
+      typeof entry.repo === "string" &&
+      REPO_SLUG_RE.test(entry.repo) &&
+      !entry.repo.includes("..") &&
+      (entry.branch === undefined || isValidBranchRef(entry.branch))
+    ) {
+      const key = catalogEntryKey(entry);
+      if (seenRepos.has(key)) {
+        const display = entry.branch
+          ? `${entry.repo}@${entry.branch}`
+          : entry.repo;
         errors.push(
-          `${scope}.repo '${entry.repo}' is duplicated in catalog.json.`,
+          `${scope}.repo '${display}' is duplicated in catalog.json.`,
         );
       }
-      seenRepos.add(lower);
+      seenRepos.add(key);
     }
     if (entry.name !== undefined) {
       checkDisplayLine(entry.name, 80, `${scope}.name`, errors);
@@ -1407,13 +1666,13 @@ export function validateCatalogStructure(
     if (baseCatalog && Array.isArray(baseCatalog.pockets)) {
       for (const entry of baseCatalog.pockets) {
         if (entry && typeof entry.repo === "string") {
-          baseVerified.set(entry.repo.toLowerCase(), entry.verified === true);
+          baseVerified.set(catalogEntryKey(entry), entry.verified === true);
         }
       }
     }
     for (const entry of catalog.pockets) {
       if (!entry || typeof entry.repo !== "string") continue;
-      const wasVerified = baseVerified.get(entry.repo.toLowerCase()) === true;
+      const wasVerified = baseVerified.get(catalogEntryKey(entry)) === true;
       if (entry.verified === true && !wasVerified) {
         errors.push(
           `${entry.repo}: community submissions must set "verified": false (only maintainers grant Verified status).`,
@@ -1471,14 +1730,61 @@ export async function validateRemoteRepo(entry) {
   if (meta.disabled)
     errors.push(`${slug}: disabled repositories cannot be listed.`);
 
-  const ref = meta.default_branch || "HEAD";
-  const rawBase = `https://raw.githubusercontent.com/${slug}/${encodeURIComponent(ref)}`;
+  const explicitBranch =
+    typeof entry.branch === "string" && entry.branch.length > 0
+      ? entry.branch
+      : null;
+  const label = explicitBranch ? `${slug}@${explicitBranch}` : slug;
+
+  const fail = (message) => ({
+    ok: false,
+    errors: [...errors, `${label}: ${message}`],
+    manifestId: null,
+  });
+  const api = `https://api.github.com/repos/${slug}`;
+  const latest = await githubFetch(`${api}/releases/latest`);
+  if (!latest.ok) {
+    return fail(
+      latest.status === 404
+        ? "Publish a stable GitHub release before submitting. A tag alone is insufficient."
+        : `Could not check the latest release (HTTP ${latest.status}).`,
+    );
+  }
+  const release = await latest.json();
+  const tag = release.tag_name;
+  if (
+    release.draft !== false ||
+    release.prerelease !== false ||
+    !isValidBranchRef(tag) ||
+    tag.includes("/")
+  ) {
+    return fail(
+      "Expected a published stable release tagged with the Pocket version.",
+    );
+  }
+  // Resolve once, including annotated tags. Audit every file at the same commit.
+  const commit = await githubFetch(`${api}/commits/refs/tags/${tag}`);
+  const treeRef = commit.ok && (await commit.json()).sha;
+  if (!/^[a-f0-9]{40}$/.test(treeRef))
+    return fail(`Cannot resolve release tag ${tag}.`);
+  const branch = explicitBranch || meta.default_branch;
+  if (!branch) return fail("Missing default branch.");
+  const compare = await githubFetch(
+    `${api}/compare/${treeRef}...${encodeURIComponent(branch)}?per_page=1`,
+  );
+  if (
+    !compare.ok ||
+    !["ahead", "identical"].includes((await compare.json()).status)
+  ) {
+    return fail(`Release ${tag} must be on branch '${branch}'.`);
+  }
+  const rawBase = `https://raw.githubusercontent.com/${slug}/${treeRef}`;
 
   const [manifestRes, cfRes, treeRes] = await Promise.all([
     githubFetch(`${rawBase}/pocket.yaml`),
     githubFetch(`${rawBase}/Containerfile`),
     githubFetch(
-      `https://api.github.com/repos/${slug}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+      `https://api.github.com/repos/${slug}/git/trees/${treeRef}?recursive=1`,
       {
         Accept: "application/vnd.github+json",
       },
@@ -1492,13 +1798,27 @@ export async function validateRemoteRepo(entry) {
       `${slug}: missing root pocket.yaml (HTTP ${manifestRes.status}).`,
     );
   } else {
-    const yamlText = await manifestRes.text();
-    const res = validatePocketManifest(yamlText);
-    if (!res.ok) {
-      errors.push(...res.errors.map((e) => `${slug}: ${e}`));
+    const read = await readResponseTextBounded(
+      manifestRes,
+      MAX_ROOT_CONFIG_BYTES,
+      `${slug}: pocket.yaml`,
+    );
+    if (read.error) {
+      errors.push(read.error);
     } else {
-      parsedManifest = res.manifest;
-      manifestId = res.manifest.metadata.id;
+      const res = validatePocketManifest(read.text);
+      if (!res.ok) {
+        errors.push(...res.errors.map((e) => `${slug}: ${e}`));
+      } else {
+        parsedManifest = res.manifest;
+        manifestId = res.manifest.metadata.id;
+        const version = res.manifest.metadata.version;
+        if (tag !== version && tag !== `v${version}`) {
+          errors.push(
+            `${label}: release tag ${tag} must match metadata.version ${version} (optional v prefix).`,
+          );
+        }
+      }
     }
   }
 
@@ -1510,10 +1830,18 @@ export async function validateRemoteRepo(entry) {
       );
     }
   } else {
-    const cfText = await cfRes.text();
-    const cf = validateContainerfile(cfText);
-    if (!cf.ok) {
-      errors.push(...cf.errors.map((e) => `${slug}: ${e}`));
+    const read = await readResponseTextBounded(
+      cfRes,
+      MAX_ROOT_CONFIG_BYTES,
+      `${slug}: Containerfile`,
+    );
+    if (read.error) {
+      errors.push(read.error);
+    } else {
+      const cf = validateContainerfile(read.text);
+      if (!cf.ok) {
+        errors.push(...cf.errors.map((e) => `${slug}: ${e}`));
+      }
     }
   }
 
@@ -1532,10 +1860,18 @@ export async function validateRemoteRepo(entry) {
           `${slug}: missing Compose file '${relPath}' (HTTP ${composeRes.status}).`,
         );
       } else {
-        const composeText = await composeRes.text();
-        const audit = validateComposeFile(composeText, relPath);
-        if (!audit.ok) {
-          errors.push(...audit.errors.map((e) => `${slug}: ${e}`));
+        const read = await readResponseTextBounded(
+          composeRes,
+          MAX_ROOT_CONFIG_BYTES,
+          `${slug}: ${relPath}`,
+        );
+        if (read.error) {
+          errors.push(read.error);
+        } else {
+          const audit = validateComposeFile(read.text, relPath);
+          if (!audit.ok) {
+            errors.push(...audit.errors.map((e) => `${slug}: ${e}`));
+          }
         }
       }
     }
@@ -1577,7 +1913,76 @@ export async function validateRemoteRepo(entry) {
 
 const MAX_WALK_DEPTH = 16;
 
-function readBoundedRegularFile(filePath, label) {
+async function readResponseTextBounded(res, maxBytes, label) {
+  const lenHeader = res.headers?.get?.("content-length");
+  if (lenHeader && Number(lenHeader) > maxBytes) {
+    return {
+      error: `${label} exceeds the ${Math.round(maxBytes / 1024)} KiB size limit.`,
+    };
+  }
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      return {
+        error: `${label} exceeds the ${Math.round(maxBytes / 1024)} KiB size limit.`,
+      };
+    }
+    return { text };
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          error: `${label} exceeds the ${Math.round(maxBytes / 1024)} KiB size limit.`,
+        };
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { text: Buffer.concat(chunks, total).toString("utf8") };
+}
+
+function readBoundedRegularFile(filePath, label, rootDir = null) {
+  if (rootDir) {
+    const cleanRel = path.relative(rootDir, filePath).replace(/\\/g, "/");
+    if (!cleanRel || cleanRel.startsWith("..") || path.isAbsolute(cleanRel)) {
+      return { error: `${label} escapes the Pocket folder.` };
+    }
+    let cur = rootDir;
+    const parts = cleanRel.split("/");
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      if (
+        i + 1 < parts.length &&
+        (seg.startsWith(".") || EXCLUDED_DIRS.has(seg))
+      ) {
+        return {
+          error: `${label} cannot traverse hidden or excluded directory '${seg}'.`,
+        };
+      }
+      cur = path.join(cur, seg);
+      let st;
+      try {
+        st = fs.lstatSync(cur);
+      } catch {
+        return { missing: true };
+      }
+      if (st.isSymbolicLink()) {
+        return {
+          error: `${label} must not traverse or point to a symbolic link.`,
+        };
+      }
+    }
+  }
   let stat;
   try {
     stat = fs.lstatSync(filePath);
@@ -1591,6 +1996,13 @@ function readBoundedRegularFile(filePath, label) {
   }
   if (stat.size > MAX_ROOT_CONFIG_BYTES) {
     return { error: `${label} exceeds the 128 KiB size limit.` };
+  }
+  if (rootDir) {
+    const realRoot = fs.realpathSync(rootDir);
+    const realLeaf = fs.realpathSync(filePath);
+    if (realLeaf !== realRoot && !realLeaf.startsWith(realRoot + path.sep)) {
+      return { error: `${label} escapes the Pocket folder.` };
+    }
   }
   return { content: fs.readFileSync(filePath, "utf8") };
 }
@@ -1657,7 +2069,7 @@ export function validateLocalPocketDir(dir) {
     ];
     for (const relPath of composePaths) {
       const fullComposePath = path.join(dir, relPath);
-      const composeFile = readBoundedRegularFile(fullComposePath, relPath);
+      const composeFile = readBoundedRegularFile(fullComposePath, relPath, dir);
       if (composeFile.missing) {
         errors.push(`Missing referenced Compose file '${relPath}'.`);
       } else if (composeFile.error) {
@@ -1745,7 +2157,10 @@ async function main() {
           manifestIds.set(lowerId, entry.repo);
         }
       }
-      console.log(`OK: ${entry.repo} (id: ${res.manifestId})`);
+      const display = entry.branch
+        ? `${entry.repo}@${entry.branch}`
+        : entry.repo;
+      console.log(`OK: ${display} (id: ${res.manifestId})`);
     }
   }
 
