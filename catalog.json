@@ -12,6 +12,12 @@
       "name": "Jellyfin",
       "description": "Stream your movies, TV shows, and music with Jellyfin.",
       "verified": false
-    }
+    },
+    {
+      "repo": "thetoasteth/Docker-Minecraft-Server-Pocket",
+      "name": "Docker Minecraft Server",
+      "description": "Self-hosted Minecraft Java Edition server with live dashboard, world/version switching, and playit.gg sharing.",
+      "verified": false
+    }    
   ]
 }
